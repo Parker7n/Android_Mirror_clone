@@ -1,0 +1,77 @@
+# Android offline mirror: downloads every dependency on GitHub's servers and attaches it to a Release.
+# Runs every Monday, or from the Actions tab. See ARCHITECTURE.md.
+name: Build Android offline mirror
+on:
+  workflow_dispatch:
+    inputs:
+      extra_deps:
+        description: 'Extra libraries for this run, separated by ", " (group:artifact or group:artifact:version)'
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 6 * * 1"
+permissions:
+  contents: write
+concurrency:
+  group: android-mirror
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TAG: android-mirror-latest
+      EXTRA_DEPS: ${{ inputs.extra_deps }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Accept SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+      - name: Look up the latest versions
+        run: python3 mirror/resolve.py
+      - name: Download Android platform and Gradle
+        run: |
+          set -e
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-$SDK_PLATFORM"
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/g.zip "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+          unzip -q /tmp/g.zip -d /tmp
+      - name: Cache the essentials, then each extra library
+        run: |
+          set -e
+          export GRADLE_USER_HOME="$GITHUB_WORKSPACE/ghome"
+          G="/tmp/gradle-$GRADLE_VERSION/bin/gradle"
+          TASKS="assembleDebug assembleRelease assembleDebugAndroidTest testDebugUnitTest lintDebug"
+          cd mirror
+          "$G" --no-daemon --console=plain assembleDebug
+          "$G" --no-daemon --console=plain --continue $TASKS || echo "::warning::Some optional warm-up tasks failed"
+          : > ok.txt
+          while read -r lib; do
+            echo "::group::$lib"
+            if "$G" --no-daemon --console=plain assembleDebug "-PextraLib=$lib" </dev/null; then
+              echo "$lib" >> ok.txt
+              "$G" --no-daemon --console=plain --continue $TASKS "-PextraLib=$lib" </dev/null || true
+            else
+              echo "$lib" >> failed.txt
+              echo "::warning::Extra library failed to build: $lib"
+            fi
+            echo "::endgroup::"
+          done < extras.txt
+          mv ok.txt extras.txt
+      - name: Pack the mirror
+        run: python3 mirror/pack.py
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          NOTES="Gradle $GRADLE_VERSION, SDK $SDK_PLATFORM. Versions: libs.versions.toml. Extras: manifest.json."
+          # upload everything to a draft first, so a failed upload leaves the old release in place
+          gh release delete "$TAG-new" --yes || true
+          gh release create "$TAG-new" out/* --draft --title "Android offline mirror" --notes "$NOTES"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release edit "$TAG-new" --tag "$TAG" --draft=false
+          { echo "### Published $TAG"; echo "$NOTES"; echo; echo "Skipped extras:"; cat mirror/failed.txt; } >> "$GITHUB_STEP_SUMMARY"

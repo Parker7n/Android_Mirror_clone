@@ -1,0 +1,5 @@
+# Libraries you always want, separated by ", ". New lines are fine too.
+# group:artifact        -> latest stable version
+# group:artifact:1.2.3  -> that exact version
+# Example (remove the # to use):
+# com.squareup.okhttp3:okhttp, io.coil-kt.coil3:coil-compose, com.google.code.gson:gson:2.11.0
